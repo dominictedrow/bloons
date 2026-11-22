@@ -74,23 +74,27 @@ class Agent:
                     action = ACTIONS[i]
                     env.act(action)
 
+            #Exits the loop once the round is done
             if env.state().outcome == 'loss' or env.state().outcome == 'win':
                 done = True
                 book.append((current, action, reward, env.state(), done, list(env.actions().values())))
                 break
             
-            book.append((current, action, reward, env.state(), done))
+            #Write to the replay memory then increment eplison and step count
+            book.append((current, i, reward, env.state(), done))
             e = max(e * config.epsilon_decay, config.epsilon_min)
             step_count+=1
-            
+
+            #Sync target and policy
             if step_count >= config.sync_rate:
                 target_agent.load_state_dict(agent.state_dict())
                 step_count = 0
 
+            #Optimize the dqns
             if step_count % config.optimize_rate == 0:
                 agent.optimize(book.sample(config.bacth_size), agent, target_agent, config.discount)
             
-
+        #Save Model weights for inference
         torch.save(agent.state_dict(), "model_weights.pth")
 
     def run(self):
