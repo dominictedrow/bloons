@@ -2592,6 +2592,7 @@ def test_env_actions_and_dispatch(tmp_path):
     bot.last = SimpleNamespace(placeable=h.placeable_masks())
     acts = bot.actions()
     assert list(acts) == ACTIONS and len(set(ACTIONS)) == len(ACTIONS)
+    assert ACTIONS[-1] == "wait" and acts["wait"] and bot.act("wait").ok
     assert acts["start_round"] and acts["upgrade 0 0"] and acts["sell 0"] and not acts["sell 1"]
     assert not acts["sell hero"] and not acts["upgrade 1 0"]
     assert any(acts[f"place dart_monkey {i} {j}"] for i in range(24) for j in range(16))
@@ -2600,6 +2601,22 @@ def test_env_actions_and_dispatch(tmp_path):
     assert h.slots[0] == tid
     assert bot.act("sell 5").reason == "no_tower" and bot.act("upgrade 5 1").reason == "no_tower"
     assert bot.act(ACTIONS.index("sell hero")).reason == "no_hero"
+    bot.allow_sell = False                              # Bot(sell=False): sells masked, list unchanged
+    acts = bot.actions()
+    assert list(acts) == ACTIONS and not any(v for n, v in acts.items() if n.startswith("sell"))
+    assert acts["upgrade 0 0"]
+    bot.max_towers = 1                                  # 1 tower down: no more placing, hero still ok
+    acts = bot.actions()
+    assert not any(v for n, v in acts.items() if n.startswith("place "))
+    assert any(v for n, v in acts.items() if n.startswith("hero ")) and acts["upgrade 0 0"]
+    bot.max_towers = 15
+    assert any(v for n, v in bot.actions().items() if n.startswith("place "))
+    # restart clears the reward baseline; a victory screen (no Restart) falls back to new_game
+    from bloons.result import ActionResult
+    bot.lives0, bot.reward = 150, 3
+    h.restart = lambda: ActionResult(False, "not_in_game:victory")
+    h.new_game = lambda: ActionResult(True, "new_game")
+    assert bot.restart().reason == "new_game" and (bot.last, bot.reward, bot.lives0) == (None, 0, None)
 
 
 def test_env_reward():
@@ -2608,9 +2625,26 @@ def test_env_reward():
     bot = Bot.__new__(Bot)
     bot.lives0 = None
     st = lambda lives, ended=False, outcome=None: S(lives=lives, round_ended=ended, outcome=outcome)  # noqa: E731
-    seq = [(None, st(150), 0), (st(150), st(150, True), 3), (st(150), st(140), 0),
-           (st(140), st(140, True), -10), (st(140), st(140, True), 3),
-           (st(140), st(0, outcome="loss"), -11), (st(0, outcome="loss"), st(0, outcome="loss"), 0),
-           (st(0, outcome="loss"), st(140), 0), (st(140), st(140, outcome="win"), 3)]
+    seq = [(None, st(150), 0), (st(150), st(150, True), 1), (st(150), st(140), 0),
+           (st(140), st(140, True), 0.5), (st(140), st(140, True), 1),
+           (st(140), st(0, outcome="loss"), -10), (st(0, outcome="loss"), st(0, outcome="loss"), 0),
+           (st(0, outcome="loss"), st(140), 0), (st(140), st(145, True), 1),   # lives gained: no bonus
+           (st(145), st(145, outcome="win"), 1)]
     for prev, s, want in seq:
-        assert bot._reward(prev, s) == want, (s, want)
+        assert abs(bot._reward(prev, s) - want) < 1e-9, (s, want)
+    # state() clears a popup and reads again; a round end seen on the popup frame still pays
+    frames = iter([S(lives=150, round_ended=True, outcome=None, screen="level_up"),
+                   S(lives=150, round_ended=False, outcome=None, screen="game")])
+    clicked = []
+    bot.h = S(observe=lambda: next(frames), prompt_actions={"level_up": "menus.level_up_continue"},
+              handle_prompts=lambda: clicked.append(1))
+    bot.last, bot.lives0 = st(150), 150
+    bot.pending = 0
+    assert bot.state().screen == "game" and bot.reward == 1 and clicked == [1]
+    # take_reward() sums across state() calls: a round end seen on an extra read isn't lost
+    frames = iter([S(lives=150, round_ended=False, outcome=None, screen="game"),
+                   S(lives=150, round_ended=True, outcome=None, screen="game"),
+                   S(lives=150, round_ended=False, outcome=None, screen="game")])
+    assert bot.take_reward() == 1                       # the popup test's round
+    bot.state(); bot.state(); bot.state()
+    assert bot.reward == 0 and bot.take_reward() == 1 and bot.take_reward() == 0
