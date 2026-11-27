@@ -642,7 +642,8 @@ def test_map_masks():
         assert data["_meta"]["game_version"], f.name
         for cls, d in data.get("masks", {}).items():      # maps without a sweep have none
             m = Mask.from_json(d)
-            assert 0.05 < m.ok.mean() < 0.95, (f.name, cls)
+            lo = 0.0 if cls.startswith("water_") else 0.05    # a little lake is a small mask
+            assert lo < m.ok.mean() < 0.95, (f.name, cls)
     mm = calib.path("maps/monkey_meadow.json")
     if mm.exists():
         m = Mask.from_json(json.loads(mm.read_text())["masks"]["land_r6"])
@@ -1561,6 +1562,9 @@ def test_harness_new_game_save_exists(tmp_path):
     assert h.map_name == "monkey_meadow"                    # unchanged on failure
     g, h, st = _menu_harness(tmp_path, "home", save_exists=True)
     assert h.new_game("tree_stump", "easy", "standard", overwrite_save=True) and h.map_name == "tree_stump"
+    g, h, st = _menu_harness(tmp_path, "home", save_exists=True)
+    h.overwrite_save = True                                 # what env.Bot sets: no-arg calls overwrite
+    assert h.new_game("tree_stump", "easy", "standard") and st["kind"] == "game"
 
 
 def test_harness_pick_map_fallbacks(tmp_path):
@@ -1716,7 +1720,11 @@ def test_harness_observe(tmp_path):
     # outcome needs two victory frames, then sticks; the HUD isn't read off-game
     seq[:] = [Screen("victory")] * 2 + [Screen("pause")]
     assert h.observe().outcome is None and h.observe().outcome == "win" and h.observe().outcome == "win"
-    assert h.rounds_done == 5
+    assert h.rounds_done == 40                       # a win = Easy's final round done
+    h.new_episode(); h.rounds_done = 40              # final round already counted by round_ended
+    seq[:] = [Screen("victory")] * 2
+    h.observe(); h.observe()
+    assert h.rounds_done == 40
     # ability estimate: just gained -> cooling with frac 1, ready after its cooldown
     h.hero_choice = "benjamin"
     h.register_hero((0.75, 0.25), 1020)
@@ -2144,7 +2152,10 @@ def test_obs_spec_matches_data():
     rounds = json.loads((data / "rounds.json").read_text())["rounds"]
     assert set(spec["tower_kinds"]) == set(towers) and set(spec["heroes"]) == set(heroes)
     assert set().union(*(r["counts"] for r in rounds)) <= set(spec["bloon_types"])
-    assert set(spec["maps"]) >= {p.name[:-5] for p in (data / "maps").glob("*.json") if p.name.count(".") == 1}
+    # every playable map has its own one-hot (an unlisted map would encode as all zeros);
+    # new maps go at the end so existing indices don't move
+    assert set(spec["maps"]) == {p.name[:-5] for p in (data / "maps").glob("*.json") if p.name.count(".") == 1}
+    assert len(set(spec["maps"])) == len(spec["maps"])
     assert len(set(spec["tower_kinds"])) == len(spec["tower_kinds"])
 
 
@@ -2595,9 +2606,20 @@ def test_env_actions_and_dispatch(tmp_path):
     assert ACTIONS[-1] == "wait" and acts["wait"] and bot.act("wait").ok
     assert acts["start_round"] and acts["upgrade 0 0"] and acts["sell 0"] and not acts["sell 1"]
     assert not acts["sell hero"] and not acts["upgrade 1 0"]
-    assert any(acts[f"place dart_monkey {i} {j}"] for i in range(24) for j in range(16))
-    assert not any(v for n, v in acts.items() if n.startswith("place super_monkey"))   # too expensive
-    assert any(v for n, v in acts.items() if n.startswith("hero "))
+    assert acts["select dart_monkey"] and acts["select hero"]
+    assert not acts["select super_monkey"]                                    # too expensive
+    assert not any(v for n, v in acts.items() if n.startswith("place "))     # nothing selected
+    assert bot.act("place 0 0").reason == "nothing_selected"
+    assert bot.act("select dart_monkey").ok
+    acts = bot.actions()
+    assert not acts["select dart_monkey"] and acts["select hero"]            # no reselect
+    assert any(acts[f"place {i} {j}"] for i in range(24) for j in range(16))
+    from bloons import obsvec
+    bot.last.selected = bot.selected
+    seg = {n: (a, b) for n, a, b in obsvec.layout()}["selected"]
+    v = obsvec.vector(bot.last)
+    assert v[seg[0]:seg[1]].tolist() == obsvec._onehot("dart_monkey", obsvec.load_spec()["tower_kinds"] + ["hero"])
+    bot.selected = None
     assert h.slots[0] == tid
     assert bot.act("sell 5").reason == "no_tower" and bot.act("upgrade 5 1").reason == "no_tower"
     assert bot.act(ACTIONS.index("sell hero")).reason == "no_hero"
@@ -2607,16 +2629,31 @@ def test_env_actions_and_dispatch(tmp_path):
     assert acts["upgrade 0 0"]
     bot.max_towers = 1                                  # 1 tower down: no more placing, hero still ok
     acts = bot.actions()
-    assert not any(v for n, v in acts.items() if n.startswith("place "))
-    assert any(v for n, v in acts.items() if n.startswith("hero ")) and acts["upgrade 0 0"]
+    assert not acts["select dart_monkey"]
+    assert acts["select hero"] and acts["upgrade 0 0"]
     bot.max_towers = 15
-    assert any(v for n, v in bot.actions().items() if n.startswith("place "))
+    assert bot.actions()["select dart_monkey"]
+    bot.max_per_kind = 1                                # 1 dart down: no more darts, others ok
+    acts = bot.actions()
+    assert not acts["select dart_monkey"] and acts["select hero"]
+    bot.max_per_kind = 2
+    assert bot.actions()["select dart_monkey"]
     # restart clears the reward baseline; a victory screen (no Restart) falls back to new_game
     from bloons.result import ActionResult
     bot.lives0, bot.reward = 150, 3
     h.restart = lambda: ActionResult(False, "not_in_game:victory")
     h.new_game = lambda: ActionResult(True, "new_game")
-    assert bot.restart().reason == "new_game" and (bot.last, bot.reward, bot.lives0) == (None, 0, None)
+    bot.selected = "hero"
+    assert bot.restart().reason == "new_game"
+    assert (bot.last, bot.reward, bot.lives0, bot.selected) == (None, 0, None, None)
+
+
+def test_env_options():
+    from bloons.env import Bot
+    maps, diffs = Bot.options()
+    assert "monkey_meadow" in maps and maps == sorted(maps)
+    assert not any("." in m for m in maps)              # no .mac / .spots / .bg sidecars
+    assert diffs == ["easy", "medium", "hard"]
 
 
 def test_env_reward():
@@ -2624,17 +2661,19 @@ def test_env_reward():
     from bloons.env import Bot
     bot = Bot.__new__(Bot)
     bot.lives0 = None
-    st = lambda lives, ended=False, outcome=None: S(lives=lives, round_ended=ended, outcome=outcome)  # noqa: E731
+    st = lambda lives, ended=False, outcome=None, n=0: S(lives=lives, round_ended=ended, outcome=outcome,  # noqa: E731
+                                                         rounds_done=n)
     seq = [(None, st(150), 0), (st(150), st(150, True), 1), (st(150), st(140), 0),
-           (st(140), st(140, True), 0.5), (st(140), st(140, True), 1),
+           (st(140), st(140, True), 0.0), (st(140), st(140, True), 1),
            (st(140), st(0, outcome="loss"), -10), (st(0, outcome="loss"), st(0, outcome="loss"), 0),
            (st(0, outcome="loss"), st(140), 0), (st(140), st(145, True), 1),   # lives gained: no bonus
-           (st(145), st(145, outcome="win"), 1)]
+           (st(145, n=39), st(145, outcome="win", n=40), 1),                    # final round via the win
+           (st(145, n=40), st(145, outcome="win", n=40), 0)]                    # already paid at round_ended
     for prev, s, want in seq:
         assert abs(bot._reward(prev, s) - want) < 1e-9, (s, want)
     # state() clears a popup and reads again; a round end seen on the popup frame still pays
-    frames = iter([S(lives=150, round_ended=True, outcome=None, screen="level_up"),
-                   S(lives=150, round_ended=False, outcome=None, screen="game")])
+    frames = iter([S(lives=150, round_ended=True, outcome=None, rounds_done=0, screen="level_up"),
+                   S(lives=150, round_ended=False, outcome=None, rounds_done=0, screen="game")])
     clicked = []
     bot.h = S(observe=lambda: next(frames), prompt_actions={"level_up": "menus.level_up_continue"},
               handle_prompts=lambda: clicked.append(1))
@@ -2642,9 +2681,28 @@ def test_env_reward():
     bot.pending = 0
     assert bot.state().screen == "game" and bot.reward == 1 and clicked == [1]
     # take_reward() sums across state() calls: a round end seen on an extra read isn't lost
-    frames = iter([S(lives=150, round_ended=False, outcome=None, screen="game"),
-                   S(lives=150, round_ended=True, outcome=None, screen="game"),
-                   S(lives=150, round_ended=False, outcome=None, screen="game")])
+    frames = iter([S(lives=150, round_ended=False, outcome=None, rounds_done=0, screen="game"),
+                   S(lives=150, round_ended=True, outcome=None, rounds_done=0, screen="game"),
+                   S(lives=150, round_ended=False, outcome=None, rounds_done=0, screen="game")])
     assert bot.take_reward() == 1                       # the popup test's round
     bot.state(); bot.state(); bot.state()
     assert bot.reward == 0 and bot.take_reward() == 1 and bot.take_reward() == 0
+
+
+def test_env_games_log(tmp_path):
+    import json
+    from types import SimpleNamespace as S
+    from bloons.env import Bot
+    bot = Bot.__new__(Bot)
+    bot.lives0, bot.last, bot.pending, bot.log = None, None, 0, tmp_path / "games.jsonl"
+    st = lambda n, ended=False, outcome=None: S(lives=100, money=500, rounds_done=n, round_ended=ended,  # noqa: E731
+                                                outcome=outcome, screen="game")
+    frames = iter([st(0), st(1, True), st(1), st(1, outcome="loss"), st(1, outcome="loss")])
+    bot.h = S(observe=lambda: next(frames), prompt_actions={}, map_name="carved", difficulty="easy", registry={},
+              game=S(grab=lambda: None))
+    for _ in range(5):
+        bot.state()
+    lines = [json.loads(x) for x in bot.log.read_text().splitlines()]
+    assert [x["event"] for x in lines] == ["start", "round", "loss"]   # sticky loss logged once
+    assert lines[1]["map"] == "carved" and lines[1]["game_reward"] == 1
+    assert lines[2]["game_reward"] == -9 and lines[2]["shot"] is None and bot.game_reward == 0  # totals reset after the game

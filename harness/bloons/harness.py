@@ -29,6 +29,12 @@ from .result import ActionResult
 from .state import RoundTracker
 
 DATA = Path(__file__).parent / "data"
+DIFFICULTIES = ("easy", "medium", "hard")     # what new_game() can pick
+
+
+def playable_maps():
+    """Every map with a data file (maps/<name>.json), sorted: what new_game() can open."""
+    return sorted(f.stem for f in (DATA / "maps").glob("*.json") if "." not in f.stem)
 SCROLL_LINES = 200        # past the shop's full length (~30 events x 5 lines, RESEARCH 3.1)
 HERO_TID = "hero"         # the hero's id in place contexts and can_sell
 PARK = (0.92, 0.5)        # cursor rest point over the shop: off the map, for the before-hold frame
@@ -102,6 +108,7 @@ class BloonsHarness:
         self.difficulty = difficulty
         self.hero_choice = hero
         self.sleep = sleep
+        self.overwrite_save = False     # new_game()'s default; env.Bot turns it on
         self.ui = ui.UI
         self.towers = load_data("towers.json")["towers"]
         self.n_slots = load_data("obs.json")["tower_slots"]   # tower slots in observe() / to_vector
@@ -137,7 +144,9 @@ class BloonsHarness:
         self.prompt_actions = {k: v for k, v in self.ui["prompts"].items()
                                if not k.startswith("_") and k not in ("max_steps", "after_click_s")}
         self.tracker = RoundTracker()
-        self.rounds = {r["round"]: r for r in load_data("rounds.json")["rounds"]}
+        rj = load_data("rounds.json")
+        self.rounds = {r["round"]: r for r in rj["rounds"]}
+        self.final_round = rj["final_round"]     # difficulty -> last Standard round (win after it)
         self.new_episode()
 
     def _set_map(self, map_name, spots_path=None):
@@ -1431,19 +1440,22 @@ class BloonsHarness:
             names = self._flip(step, names, norm)
         return ActionResult(False, "map_not_found")
 
-    def new_game(self, map_name=None, difficulty=None, mode=None, overwrite_save=False):
+    def new_game(self, map_name=None, difficulty=None, mode=None, overwrite_save=None):
         """Start a game: home -> Play -> map (found by name) -> difficulty -> mode, then the
         Sandbox popup's OK. Defaults: the harness's current map / difficulty / mode. Sandbox
         is locked on maps not beaten yet ('no_game' after the timeout). If that map and
         difficulty has a saved game the game asks 'Overwrite save?': OK only with
         `overwrite_save=True`, else Cancel and 'save_exists' (the save is the player's).
+        `overwrite_save=None` uses self.overwrite_save (False, unless env.Bot set it).
         ok -> the harness is set up for the new map with a fresh episode."""
         map_name = map_name or self.map_name
         difficulty = difficulty or self.difficulty
         mode = mode or self.mode
+        if overwrite_save is None:
+            overwrite_save = self.overwrite_save
         if not (DATA / "maps" / f"{map_name}.json").exists():
             return ActionResult(False, "unknown_map")
-        if difficulty not in ("easy", "medium", "hard"):
+        if difficulty not in DIFFICULTIES:
             return ActionResult(False, "unknown_difficulty")
         if f"mode_{mode}" not in self.ui["menus"]:    # every mode but sandbox plays as standard
             return ActionResult(False, "unknown_mode")
@@ -1598,7 +1610,10 @@ class BloonsHarness:
                     self._xp_round = max(self._xp_round, r)
                 self.rounds_done = ended[-1]
             elif rs.outcome == "win" and was_outcome is None:
-                self.rounds_done += 1
+                # the final round sometimes fires round_ended before the victory screen: a win
+                # means exactly the final round is done, so don't count it twice
+                self.rounds_done = max(self.rounds_done,
+                                       self.final_round.get(self.difficulty, self.rounds_done + 1))
             run = self.tracker.running_round        # lag-corrected, unlike the raw HUD round
             if rs.round_active and run:
                 self.rounds_done = run - 1

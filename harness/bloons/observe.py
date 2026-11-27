@@ -106,6 +106,7 @@ class GameState:
     bloons: Optional[list] = None   # [detect.Bloon(x, y, kind, count, area, dist)]; None = no background yet
     slots: list = field(default_factory=list)   # tid or None per tower slot (stable while the tower lives)
     extra: dict = field(default_factory=dict)
+    selected: Optional[str] = None  # env.Bot's 'select' choice (a tower kind or 'hero'); harness-side only
 
     def to_vector(self, spec=None):
         """float32 (D,): obsvec.vector; obsvec.layout() names the parts."""

@@ -41,6 +41,7 @@
    ]
   ]
  },
+ "final_round": {"easy": 40, "medium": 60, "hard": 80, "impoppable": 100},
  "rounds": [
   {
    "round": 1,

@@ -148,6 +148,9 @@ def _encode(state, spec):
         owner = slots.index(a.tid) + 1 if a.tid in slots else 0
         b.add(f"ability{k}", [1.0, a.ready, a.cooldown_frac, a.between_rounds,
                               owner / n, a.tid == "hero"])
+
+    # --- what env.Bot's next 'place i j' would put down ---
+    b.add("selected", _onehot(get("selected"), spec["tower_kinds"] + ["hero"]))
     return b
 
 

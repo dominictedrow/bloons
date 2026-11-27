@@ -400,7 +400,7 @@ def main(argv=None):
                           "masks": "placeable cell centres per footprint class (bloons/placement.py)"})
     entry = Mask(grid, labels == "ok").to_json()
     entry.update({"tower_key": a.key, "swept": time.strftime("%Y-%m-%d"), "counts": counts})
-    data["masks"][a.cls] = entry
+    data.setdefault("masks", {})[a.cls] = entry   # maps with only a path have no masks yet
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(data, indent=1) + "\n")
     print(f"wrote {out}")
