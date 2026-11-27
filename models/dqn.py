@@ -2,12 +2,13 @@ import torch as torch
 import torch.nn as nn
 
 
+
 class bloons_bot(nn.Module):
     def __init__(self):
         super().__init__()
-        self.layer1 = nn.Linear(1730, 5384,bias = True)
-        self.layer2 = nn.Linear(5384, 5384, bias = True)
-        self.layer3 = nn.Linear(5384, 10500, bias = True)
+        self.layer1 = nn.Linear(1775, 8384,bias = True)
+        self.layer2 = nn.Linear(8384, 8384, bias = True)
+        self.layer3 = nn.Linear(8384,  543, bias = True)
         self.optimizer = torch.optim.Adam(self.parameters(), lr=0.001)
 
     def init_params(self):

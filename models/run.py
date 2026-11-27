@@ -12,18 +12,21 @@ from bloons.env import ACTIONS, Bot
 class Configuration:
     maxlen: int = 100000
     bacth_size: int = 64
-    epsilon_init : int = 1
-    epsilon_decay : float = 0.99995
+    epsilon_init : float = 1.0
+    epsilon_decay : float = 0.9999995
     epsilon_min : float = 0.05
     sync_rate : int = 128
     discount : float = 0.99
     learning_rate : float = 0.001
     optimize_rate : int = 32
 
+
 config = Configuration()
-env = Bot(sell=False)
+maps, difficulties = Bot.options()
+maps = maps[0:3]
 
-
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+torch.set_default_device(device)
 class Agent:
 
     def train(self):
@@ -32,129 +35,187 @@ class Agent:
         target_agent = bloons_bot()
         target_agent.init_params()
         target_agent.load_state_dict(agent.state_dict()) 
-
-        step_count = 0
-        env.h.new_game()
         book = ReplayMemory(config.maxlen)
+        step_count = 0
         e = config.epsilon_init
-        current = env.state()
 
+        #Loop over every map until we hit the threshold three times in a row 
         while True:
-            done = False
-            action = ""
-            legal_mask = list(env.actions().values())
-            legal = [n for n, ok in env.actions().items() if ok]
-            
-            
-            #Epsilon greedy determines if action is random or policy
-            rand = torch.rand(1, dtype=torch.float64)
-            if e > rand.item():
-                num = torch.randint(0, len(legal), size = (1,))
-                action = legal[num]
-                env.act(action)
-                action = ACTIONS.index(action)
-                next_state = env.state()
-                reward = env.take_reward()
-
+            win = True
+            #Loop over every map 
+            for x in maps:
+                env = Bot(map_name= x, difficulty= 'medium', sell=False)
+                env.h.new_game()
+                current = env.state()    
                 
-            else:
-                #Get legal mask and dqn output
-                with torch.no_grad():
-                    x = torch.tensor(current.to_vector())
-                output = agent(x)
+                #Run one game and break if lose or win
+                while True:
+                    done = False
+                    action = ""
+                    legal_mask = list(env.actions().values())
+                    legal = [n for n, ok in env.actions().items() if ok]
+                    
+                    
+                    #Epsilon greedy determines if action is random or policy
+                    rand = torch.rand(1, dtype=torch.float64)
+                    if e > rand.item():
+                        num = torch.randint(0, len(legal), size = (1,))
+                        action = legal[num]
+                        env.act(action)
+                        action = ACTIONS.index(action)
+                        next_state = env.state()
+                        reward = env.take_reward()
 
-                #Mask the output to select highest legal q value    
-                i = 0
-                maxx = output[-1]
-                    
-                for j in range(len(legal_mask)):
-                    if legal_mask[j] and output[j] > maxx:
-                        maxx = output[j]
-                    
-                for i in range(len(legal_mask)):
-                    if legal_mask[i] and output[i] == maxx:
-                        break
                         
-                action = ACTIONS[i]
-                env.act(action)
-                action = i
-                next_state = env.state()
-                reward = env.take_reward()
+                    else:
+                        #Get legal mask and dqn output
+                        with torch.no_grad():
+                            x = torch.tensor(current.to_vector())
+                        output = agent(x)
 
-            #Exits the loop once the round is done
-            if next_state.outcome == 'loss':
-                done = True
-                book.append((torch.tensor(current.to_vector()), action, reward, torch.tensor(next_state.to_vector()), done, list(env.actions().values())))
-                env.restart()
-                current = env.state()
-                continue
+                        #Mask the output to select highest legal q value    
+                        i = 0
+                        maxx = output[-1]
+                            
+                        for j in range(len(legal_mask)):
+                            if legal_mask[j] and output[j] > maxx:
+                                maxx = output[j]
+                            
+                        for i in range(len(legal_mask)):
+                            if legal_mask[i] and output[i] == maxx:
+                                break
+                                
+                        action = ACTIONS[i]
+                        env.act(action)
+                        action = i
+                        next_state = env.state()
+                        reward = env.take_reward()
 
-            if next_state.outcome == 'win': 
-                done = True
-                book.append((torch.tensor(current.to_vector()), action, reward, torch.tensor(next_state.to_vector()), done, list(env.actions().values())))
-                break
+                    #Exits the loop once the round is done
+                    if next_state.outcome == 'loss':
+                        done = True
+                        book.append((torch.tensor(current.to_vector()), action, reward, torch.tensor(next_state.to_vector()), done, list(env.actions().values())))
+                        current = env.state()
+                        win = False
+                        break
 
+                    if next_state.outcome == 'win': 
+                        done = True
+                        book.append((torch.tensor(current.to_vector()), action, reward, torch.tensor(next_state.to_vector()), done, list(env.actions().values())))
+                        break
+
+                    
+                    #Write to the replay memory then increment eplison and step count
+                    book.append((torch.tensor(current.to_vector()), action, reward, torch.tensor(next_state.to_vector()), done, list(env.actions().values())))
+                    e = max(e * config.epsilon_decay, config.epsilon_min)
+                    step_count+=1
+                    current = next_state
+
+                    #Sync target and policy
+                    if step_count % config.sync_rate == 0 :
+                        target_agent.load_state_dict(agent.state_dict())
+
+                    #Optimize the dqns
+                    if step_count % config.optimize_rate == 0 and len(book) >= config.bacth_size:
+                        agent.optimize(book.sample(config.bacth_size), agent, target_agent, config.discount)
             
-            #Write to the replay memory then increment eplison and step count
-            book.append((torch.tensor(current.to_vector()), action, reward, torch.tensor(next_state.to_vector()), done, list(env.actions().values())))
-            e = max(e * config.epsilon_decay, config.epsilon_min)
-            step_count+=1
-            current = next_state
-
-            #Sync target and policy
-            if step_count % config.sync_rate == 0 :
-                target_agent.load_state_dict(agent.state_dict())
-
-            #Optimize the dqns
-            if step_count % config.optimize_rate == 0 and len(book) >= config.bacth_size:
-                agent.optimize(book.sample(config.bacth_size), agent, target_agent, config.discount)
-            
+            if win: break
+        
         #Save Model weights for inference
         torch.save(agent.state_dict(), "model_weights.pth")
-'''
+    
+    
+    
+    '''
     def run(self):
-        step_count = 0
-        env.h.new_game()
-        book = ReplayMemory(config.maxlen)
-        agent = bloons_bot()
-        agent.load_state_dict(torch.load("model_weights.pth", weights_only=True))
-        
-        with torch.no_grad():
+            state = torch.load("model_weights.pth", weights_only=True)
+            agent = bloons_bot()
+            agent.load_state_dict(state)
+            target_agent = bloons_bot()
+            target_agent.init_params()
+            target_agent.load_state_dict(agent.state_dict()) 
+    
+            step_count = 0
+            env.h.new_game()
+            book = ReplayMemory(config.maxlen)
+            e = config.epsilon_init
+            current = env.state()
+    
             while True:
-                current = env.state()
                 done = False
                 action = ""
-                reward = 0
-                
-                #Get Output and the mask for current
                 legal_mask = list(env.actions().values())
-                x = torch.tensor(current.to_vector())
-                output = agent(x)
-
-                #Mask all illegal actions and get highest legal action    
-                i = 0
-                maxx = output[-1]
+                legal = [n for n, ok in env.actions().items() if ok]
+                
+                
+                #Epsilon greedy determines if action is random or policy
+                rand = torch.rand(1, dtype=torch.float64)
+                if e > rand.item():
+                    num = torch.randint(0, len(legal), size = (1,))
+                    action = legal[num]
+                    env.act(action)
+                    action = ACTIONS.index(action)
+                    next_state = env.state()
+                    reward = env.take_reward()
+    
                     
-                for j in range(len(legal_mask)):
-                    if legal_mask[j] and output[j] > maxx:
-                        maxx = output[j]
-                    
-                for i in range(len(legal_mask)):
-                    if legal_mask[i] and output[i] == maxx:
-                        break
-                action = ACTIONS[i]
-                env.act(action)
-
-                #Break out of while loop if we lose or win
-                if env.state().outcome == 'loss' or env.state().outcome == 'win':
+                else:
+                    #Get legal mask and dqn output
+                    with torch.no_grad():
+                        x = torch.tensor(current.to_vector())
+                    output = agent(x)
+    
+                    #Mask the output to select highest legal q value    
+                    i = 0
+                    maxx = output[-1]
+                        
+                    for j in range(len(legal_mask)):
+                        if legal_mask[j] and output[j] > maxx:
+                            maxx = output[j]
+                        
+                    for i in range(len(legal_mask)):
+                        if legal_mask[i] and output[i] == maxx:
+                            break
+                            
+                    action = ACTIONS[i]
+                    env.act(action)
+                    action = i
+                    next_state = env.state()
+                    reward = env.take_reward()
+    
+                #Exits the loop once the round is done
+                if next_state.outcome == 'loss':
                     done = True
-                    book.append((torch.tensor(current.to_vector()), action, reward, torch.tensor(env.state().to_vector()), done, list(env.actions().values())))
-                    break    
+                    book.append((torch.tensor(current.to_vector()), action, reward, torch.tensor(next_state.to_vector()), done, list(env.actions().values())))
+                    env.restart()
+                    current = env.state()
+                    continue
+    
+                if next_state.outcome == 'win': 
+                    done = True
+                    book.append((torch.tensor(current.to_vector()), action, reward, torch.tensor(next_state.to_vector()), done, list(env.actions().values())))
+                    break
+    
+                
+                #Write to the replay memory then increment eplison and step count
+                book.append((torch.tensor(current.to_vector()), action, reward, torch.tensor(next_state.to_vector()), done, list(env.actions().values())))
+                e = max(e * config.epsilon_decay, config.epsilon_min)
+                step_count+=1
+                current = next_state
+    
+                #Sync target and policy
+                if step_count % config.sync_rate == 0 :
+                    target_agent.load_state_dict(agent.state_dict())
+    
+                #Optimize the dqns
+                if step_count % config.optimize_rate == 0 and len(book) >= config.bacth_size:
+                    agent.optimize(book.sample(config.bacth_size), agent, target_agent, config.discount)
+                
+            #Save Model weights for inference
+            torch.save(agent.state_dict(), "model_weights.pth")
+    '''
 
-                #Increment step count and write to book
-                book.append((torch.tensor(current.to_vector()), action, reward, torch.tensor(env.state().to_vector()), done, list(env.actions().values())))
-                step_count += 1
-'''
+
 
 if __name__ == "__main__":
     Agent().train()
